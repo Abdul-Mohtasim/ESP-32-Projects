@@ -1,0 +1,118 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire);
+
+// Pins
+#define TRIG_PIN    5
+#define ECHO_PIN    19
+#define BUZZER_PIN  18
+#define LED_PIN     2
+
+const float DETECT_DISTANCE = 20.0;
+
+unsigned long previousBlink = 0;
+bool ledState = false;
+
+float getDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+
+  if (duration == 0) return -1;
+
+  return duration * 0.0343 / 2.0;
+}
+
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(LED_PIN, LOW);
+
+  Wire.begin(16, 17);   // SDA = GPIO16, SCL = GPIO17
+
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)){
+    Serial.println("OLED FAILED");
+    while(1);
+  }
+
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(18,20);
+  display.println("READY");
+  display.display();
+
+  delay(1000);
+}
+
+void loop() {
+
+  float distance = getDistance();
+
+  display.clearDisplay();
+
+  display.setTextSize(1);
+
+  display.setCursor(0,0);
+  display.println("SMART DETECTOR");
+
+  display.setCursor(0,16);
+  display.print("Distance: ");
+
+  if(distance < 0){
+    display.println("---");
+  }else{
+    display.print(distance,1);
+    display.println(" cm");
+  }
+
+  display.setCursor(0,34);
+
+  if(distance > 0 && distance <= DETECT_DISTANCE){
+
+    display.println("OBJECT DETECTED");
+
+    digitalWrite(BUZZER_PIN, HIGH);
+
+    if(millis() - previousBlink >= 100){
+      previousBlink = millis();
+      ledState = !ledState;
+      digitalWrite(LED_PIN, ledState);
+    }
+
+  }else{
+
+    display.println("AREA CLEAR");
+
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(LED_PIN, LOW);
+
+  }
+
+  display.setCursor(0,54);
+  display.println("ESP32: ONLINE");
+
+  display.display();
+
+  delay(50);
+}

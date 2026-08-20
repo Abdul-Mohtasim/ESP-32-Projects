@@ -1,0 +1,363 @@
+/*
+  ====================================================
+  ESP32 Security Alarm System
+  ====================================================
+  Board:      ESP32 Dev Module
+  Core:       ESP32 Arduino Core 3.3.11
+
+  Hardware:
+    OLED SSD1306 128x64 I2C -> SDA=GPIO16, SCL=GPIO17, Addr=0x3C
+    HC-SR04 Ultrasonic      -> TRIG=GPIO5, ECHO=GPIO19
+    SG90 Servo              -> Signal=GPIO13
+    Active Buzzer (2-pin)   -> GPIO18
+    LED                     -> GPIO2
+
+  Features:
+    - WiFi connect + auto reconnect
+    - OLED status display
+    - HC-SR04 distance measurement every 100ms
+    - Buzzer/LED/Servo alarm logic
+    - Discord webhook notifications (startup + edge-triggered alert)
+  ====================================================
+*/
+
+// ================= LIBRARIES =================
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP32Servo.h>
+
+// ================= USER CONFIG =================
+const char* ssid       = "1997";
+const char* password   = "90607010";
+const char* discordWebhook = "https://discord.com/api/webhooks/1533059265399623680/85OKnEeN-nAwX-bKGsZv_1o1wUB1QonHVtudpVlO2Oo1n61LXa7vFz3RyjqPTrWU8Y84";
+
+// ================= PIN DEFINITIONS =================
+#define OLED_SDA      16
+#define OLED_SCL      17
+#define OLED_ADDR     0x3C
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+
+#define TRIG_PIN      5
+#define ECHO_PIN      19
+#define SERVO_PIN     13
+#define BUZZER_PIN    18
+#define LED_PIN       2
+
+// ================= THRESHOLDS / TIMING =================
+#define DETECTION_THRESHOLD_CM   30.0
+#define MEASURE_INTERVAL_MS      100
+#define ECHO_TIMEOUT_US          25000UL   // ~4.3 m max range, avoids long blocking
+#define NO_ECHO_DISTANCE         999.0
+
+// ================= GLOBAL OBJECTS =================
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+Servo alarmServo;
+
+// ================= STATE VARIABLES =================
+float lastDistance        = NO_ECHO_DISTANCE;
+bool  objectPresent        = false;   // current alarm state
+bool  alertNotificationSent = false;  // edge-trigger guard
+unsigned long lastMeasureTime = 0;
+
+// ================= FUNCTION PROTOTYPES =================
+void connectWiFi();
+void ensureWiFiConnected();
+void initOLED();
+void updateOLED(float distance, bool alertState);
+float measureDistanceCM();
+void setAlarmState(bool alertState);
+void sendDiscordMessage(const String &message);
+void sendStartupNotification();
+void sendDetectionNotification(float distance);
+
+// ====================================================
+// SETUP
+// ====================================================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("Booting ESP32 Security Alarm...");
+
+  // GPIO setup
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(TRIG_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(LED_PIN, LOW);
+
+  // Servo setup
+  ESP32PWM::allocateTimer(0);
+  alarmServo.setPeriodHertz(50);
+  alarmServo.attach(SERVO_PIN, 500, 2400);
+  alarmServo.write(0);
+
+  // OLED setup
+  initOLED();
+
+  // WiFi setup
+  connectWiFi();
+
+  // Startup notification
+  sendStartupNotification();
+
+  lastMeasureTime = millis();
+}
+
+// ====================================================
+// LOOP
+// ====================================================
+void loop() {
+  // Keep WiFi alive
+  ensureWiFiConnected();
+
+  // Measure distance every 100ms
+  unsigned long now = millis();
+  if (now - lastMeasureTime >= MEASURE_INTERVAL_MS) {
+    lastMeasureTime = now;
+
+    lastDistance = measureDistanceCM();
+
+    if (lastDistance <= DETECTION_THRESHOLD_CM) {
+      Serial.print("Distance: ");
+      Serial.print(lastDistance);
+      Serial.println(" cm");
+      Serial.println("Object detected");
+
+      setAlarmState(true);
+
+      // Edge-triggered notification: send only once per entry event
+      if (!alertNotificationSent) {
+        sendDetectionNotification(lastDistance);
+        alertNotificationSent = true;
+      }
+    } else {
+      Serial.print("Distance: ");
+      Serial.print(lastDistance);
+      Serial.println(" cm");
+
+      setAlarmState(false);
+
+      // Reset guard once object leaves detection zone
+      alertNotificationSent = false;
+    }
+
+    updateOLED(lastDistance, objectPresent);
+  }
+}
+
+// ====================================================
+// WIFI FUNCTIONS
+// ====================================================
+void connectWiFi() {
+  Serial.println("Connecting WiFi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+    // Non-blocking style safety: allow display refresh feedback
+    if (millis() - startAttempt > 20000UL) {
+      Serial.println("\nWiFi connect timeout, retrying...");
+      WiFi.disconnect(true);
+      delay(500);
+      WiFi.begin(ssid, password);
+      startAttempt = millis();
+    }
+  }
+
+  Serial.println();
+  Serial.println("WiFi Connected");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("WiFi Connected");
+  display.print("IP: ");
+  display.println(WiFi.localIP());
+  display.display();
+  delay(1500);
+}
+
+void ensureWiFiConnected() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi disconnected. Reconnecting...");
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+
+    unsigned long startAttempt = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000UL) {
+      delay(300);
+      Serial.print(".");
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.println();
+      Serial.println("WiFi Reconnected");
+      Serial.print("IP Address: ");
+      Serial.println(WiFi.localIP());
+    } else {
+      Serial.println();
+      Serial.println("WiFi Reconnect failed, will retry next cycle");
+    }
+  }
+}
+
+// ====================================================
+// OLED FUNCTIONS
+// ====================================================
+void initOLED() {
+  Wire.begin(OLED_SDA, OLED_SCL);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("SSD1306 allocation failed");
+    // Continue without halting; system still functions without display
+  }
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("Security Alarm");
+  display.println("Initializing...");
+  display.display();
+  delay(1000);
+}
+
+void updateOLED(float distance, bool alertState) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  // Title
+  display.setCursor(0, 0);
+  display.println("ESP32 Security Alarm");
+  display.drawLine(0, 10, SCREEN_WIDTH, 10, SSD1306_WHITE);
+
+  // WiFi status
+  display.setCursor(0, 14);
+  display.print("WiFi: ");
+  display.println(WiFi.status() == WL_CONNECTED ? "Connected" : "Disconnected");
+
+  // Distance
+  display.setCursor(0, 26);
+  if (distance >= NO_ECHO_DISTANCE) {
+    display.println("Distance: --- cm");
+  } else {
+    display.print("Distance: ");
+    display.print(distance, 1);
+    display.println(" cm");
+  }
+
+  // Status banner
+  display.setTextSize(2);
+  display.setCursor(0, 44);
+  if (alertState) {
+    display.println("ALERT!");
+  } else {
+    display.println("SAFE");
+  }
+
+  display.display();
+}
+
+// ====================================================
+// DISTANCE MEASUREMENT
+// ====================================================
+float measureDistanceCM() {
+  // Trigger pulse
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  // Measure echo pulse duration with timeout
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
+
+  if (duration == 0) {
+    // No echo received within timeout
+    return NO_ECHO_DISTANCE;
+  }
+
+  // Speed of sound = 343 m/s => 0.0343 cm/us, divide by 2 for round trip
+  float distance = (duration * 0.0343f) / 2.0f;
+  return distance;
+}
+
+// ====================================================
+// ALARM CONTROL
+// ====================================================
+void setAlarmState(bool alertState) {
+  objectPresent = alertState;
+
+  if (alertState) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    digitalWrite(LED_PIN, HIGH);
+    alarmServo.write(90);
+  } else {
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(LED_PIN, LOW);
+    alarmServo.write(0);
+  }
+}
+
+// ====================================================
+// DISCORD NOTIFICATION FUNCTIONS
+// ====================================================
+void sendDiscordMessage(const String &message) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Cannot send Discord message: WiFi not connected");
+    return;
+  }
+
+  Serial.println("Sending Discord...");
+
+  WiFiClientSecure client;
+  client.setInsecure(); // Skip certificate validation
+
+  HTTPClient https;
+
+  if (https.begin(client, discordWebhook)) {
+    https.addHeader("Content-Type", "application/json");
+
+    String payload = "{\"content\":\"" + message + "\"}";
+
+    int httpCode = https.POST(payload);
+
+    Serial.print("Discord HTTP Code: ");
+    Serial.println(httpCode);
+
+    if (httpCode == 204 || httpCode == 200) {
+      Serial.println("Notification Sent");
+    } else {
+      Serial.print("Discord send failed, response: ");
+      Serial.println(https.getString());
+    }
+
+    https.end();
+  } else {
+    Serial.println("Unable to connect to Discord webhook URL");
+  }
+}
+
+void sendStartupNotification() {
+  String ip = WiFi.localIP().toString();
+  String message = "\\u2705 ESP32 Security Alarm Online\\nIP Address: " + ip;
+  sendDiscordMessage(message);
+}
+
+void sendDetectionNotification(float distance) {
+  String distStr = String(distance, 1);
+  String message = "\\ud83d\\udea8 SECURITY ALERT \\ud83d\\udea8\\nObject detected!\\nDistance: " + distStr + " cm";
+  sendDiscordMessage(message);
+}
